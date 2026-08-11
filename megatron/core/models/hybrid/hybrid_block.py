@@ -297,6 +297,12 @@ class HybridStack(MegatronModule):
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
 
+        # A checkpoint whose input needs no grad is never reached by backward, so parameters
+        # living only inside it (e.g. adapters over a frozen backbone) get no gradient.
+        if self.config.recompute_granularity == 'full' and self.training:
+            if not hidden_states.requires_grad:
+                hidden_states = hidden_states.detach().requires_grad_(True)
+
         if inference_context and inference_context.is_static_batching():
             # NOTE(bnorick): match BaseInferenceContext attributes for
             # mamba_ssm.utils.generation.BaseInferenceContext,
