@@ -975,7 +975,10 @@ class HybridStack(MegatronModule):
                                 ):
                                     layer_kwargs["mhc_recompute_manager"] = mhc_manager
                                 if input_ids is not None and (
-                                    is_custom_layer or self._uses_hash_routing(layer)
+                                    is_custom_layer
+                                    or self._uses_hash_routing(layer)
+                                    or getattr(self.config, "moe_router_enable_vl_bias", False)
+                                    or getattr(self.config, "engram_enabled", False)
                                 ):
                                     layer_kwargs["input_ids"] = layer_input_ids
                                 if forward_context.cross_layer_state is not None and (
