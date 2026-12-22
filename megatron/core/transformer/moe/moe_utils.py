@@ -640,6 +640,29 @@ def unpermute(
         # allocation.
         permuted_tokens = permuted_tokens * permuted_probs.unsqueeze(-1)
 
+    # vLLM's moe_sum accumulates the top-k expert outputs in FP32 before writing BF16.
+    v41_fp32_reduce = False
+    try:
+        from megatron.core.transformer.experimental_attention_variant.v41_fake_quant import (
+            v41_fake_qat_enabled,
+        )
+
+        v41_fp32_reduce = v41_fake_qat_enabled()
+    except ImportError:
+        pass
+    if v41_fp32_reduce:
+        output_tokens = torch.zeros(
+            restore_shape, dtype=torch.float32, device=permuted_tokens.device
+        )
+        permuted_fp32 = permuted_tokens.float()
+        if torch.are_deterministic_algorithms_enabled():
+            output_tokens.index_add_(0, sorted_indices, permuted_fp32)
+        else:
+            output_tokens.scatter_add_(
+                0, sorted_indices.unsqueeze(1).expand(-1, hidden), permuted_fp32
+            )
+        return output_tokens.to(dtype=input_dtype)
+
     # Create an output tensor filled with zeros
     output_tokens = torch.zeros(
         restore_shape, dtype=permuted_tokens.dtype, device=permuted_tokens.device

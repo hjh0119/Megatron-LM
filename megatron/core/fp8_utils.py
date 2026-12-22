@@ -6,6 +6,7 @@ import importlib
 import weakref
 from contextlib import nullcontext
 from functools import wraps
+import os
 from typing import List, Optional, Union
 
 import torch
@@ -948,7 +949,15 @@ if HAVE_TE:
                 if "preserve_high_precision_init_val" in (
                     inspect.signature(transformer_engine.pytorch.fp8_model_init).parameters
                 ):
-                    context_args["preserve_high_precision_init_val"] = torch.is_grad_enabled()
+                    preserve = torch.is_grad_enabled()
+                    if os.environ.get('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', '0').lower() in (
+                        '1', 'true', 'yes'
+                    ):
+                        # Frozen-base runs (LoRA) never build an optimizer master from the
+                        # high-precision copy; keeping it costs 2 B/param of host memory next to
+                        # every fp8/fp4 param (130+ GiB per rank for V4.1 experts).
+                        preserve = False
+                    context_args["preserve_high_precision_init_val"] = preserve
                 fp8_context = transformer_engine.pytorch.fp8_model_init(**context_args)
 
             # First / last layer in bf16 isn't supported with delayed scaling since it

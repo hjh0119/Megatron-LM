@@ -107,6 +107,18 @@ def clamped_swiglu(y, clamp_value):
 
 
 @jit_fuser
+def clamped_swiglu_v41(y, clamp_value):
+    """vLLM's silu_and_mul_with_clamp: SiLU(gate) rounds to BF16 before up multiply."""
+    dtype = y.dtype
+    y_1, y_2 = torch.chunk(y.to(torch.float32), 2, -1)
+    y_1 = y_1.clamp(min=None, max=clamp_value)
+    y_2 = y_2.clamp(min=-clamp_value, max=clamp_value)
+    y_1 = F.silu(y_1).to(torch.bfloat16).to(torch.float32)
+    res = y_1 * y_2
+    return res.to(dtype)
+
+
+@jit_fuser
 def bias_clamped_swiglu(y, bias, clamp_value):
     """Perform clamped SwiGLU after bias addition."""
     return clamped_swiglu(y + bias, clamp_value)
@@ -152,6 +164,15 @@ def weighted_situ_glu(y, weights, gate_clamp_scale: float, linear_clamp_scale: O
     return res.to(dtype)
 
 
+@jit_fuser
+def clamped_weighted_swiglu_v41(y, weights, clamp_value):
+    """Single-rounding SwiGLU for V4.1 fake QAT (matches vLLM's fp32 activation kernel)."""
+    dtype = y.dtype
+    y_1, y_2 = torch.chunk(y.to(torch.float32), 2, -1)
+    y_1 = y_1.clamp(min=None, max=clamp_value)
+    y_2 = y_2.clamp(min=-clamp_value, max=clamp_value)
+    res = (F.silu(y_1) * y_2) * weights.to(torch.float32)
+    return res.to(dtype)
 # gradient of tanh approximation of gelu
 # gradient of actual gelu is:
 # 0.5 * (1. + torch.erf(x * 0.70710678)) + 0.3989423 * x * torch.exp(-0.5 * x * x)
@@ -406,6 +427,17 @@ class SwiGLUFunction(torch.autograd.Function):
         if gate_clamp_scale is not None:
             return situ_glu(input, gate_clamp_scale, linear_clamp_scale)
         if clamp_value is not None and clamp_value > 0:
+            single_round = False
+            try:
+                from megatron.core.transformer.experimental_attention_variant.v41_fake_quant import (
+                    v41_fake_qat_enabled,
+                )
+
+                single_round = v41_fake_qat_enabled()
+            except ImportError:
+                pass
+            if single_round:
+                return clamped_swiglu_v41(input, clamp_value)
             return clamped_swiglu(input, clamp_value)
         return swiglu(input)
 
@@ -437,11 +469,17 @@ class SwiGLUFunction(torch.autograd.Function):
 class WeightedSwiGLUFunction(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, input, weights, fp8_input_store, clamp_value, gate_clamp_scale, linear_clamp_scale
+        ctx,
+        input,
+        weights,
+        fp8_input_store,
+        clamp_value,
+        gate_clamp_scale,
+        linear_clamp_scale,
+        single_round=False,
     ):
         # Lazy import avoids the TE extension -> MLP -> fusion import cycle.
         from megatron.core.extensions.transformer_engine import propagate_te_grouped_tensor_marker
-
         input_for_backward = input.to(torch.float8_e4m3fn) if fp8_input_store else input
         propagate_te_grouped_tensor_marker(input, input_for_backward)
         ctx.save_for_backward(input_for_backward, weights)
@@ -453,6 +491,8 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
         if gate_clamp_scale is not None:
             return weighted_situ_glu(input, weights, gate_clamp_scale, linear_clamp_scale)
         if clamp_value is not None and clamp_value > 0:
+            if single_round:
+                return clamped_weighted_swiglu_v41(input, weights, clamp_value)
             return clamped_weighted_swiglu(input, weights, clamp_value)
         return weighted_swiglu(input, weights)
 
@@ -468,7 +508,7 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
             tmp, wgrad = clamped_weighted_swiglu_back(grad_output, input, weights, ctx.clamp_value)
         else:
             tmp, wgrad = weighted_swiglu_back(grad_output, input, weights)
-        return tmp, wgrad, None, None, None, None
+        return tmp, wgrad, None, None, None, None, None
 
 
 def bias_swiglu_impl(
@@ -575,8 +615,23 @@ def weighted_bias_swiglu_impl(
 
         output = TritonWeightedSwiGLUFunction.apply(input, weights, fp8_input_store, clamp_value)
     else:
+        single_round = False
+        try:
+            from megatron.core.transformer.experimental_attention_variant.v41_fake_quant import (
+                v41_fake_qat_enabled,
+            )
+
+            single_round = v41_fake_qat_enabled()
+        except ImportError:
+            pass
         output = WeightedSwiGLUFunction.apply(
-            input, weights, fp8_input_store, clamp_value, gate_clamp_scale, linear_clamp_scale
+            input,
+            weights,
+            fp8_input_store,
+            clamp_value,
+            gate_clamp_scale,
+            linear_clamp_scale,
+            single_round,
         )
 
     return output if len(ori_shape) == 2 else output.view(ori_shape[0], ori_shape[1], -1)

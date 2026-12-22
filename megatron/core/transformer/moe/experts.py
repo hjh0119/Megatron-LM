@@ -34,7 +34,7 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.fp8_utils import is_grouped_tensor
 from megatron.core.fusions.fused_bias_geglu import quick_gelu, weighted_bias_quick_geglu_impl
-from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
+from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, validate_mxfp8_tensor
 from megatron.core.inference.quantization.utils import resolve_mxfp8_backend
@@ -477,9 +477,10 @@ class TEGroupedMLP(MegatronModule):
             self.linear_fc2.use_grouped_tensor = False
         if self.config.fp8 or self.config.fp4 or self._use_grouped_tensor:
             assert HAVE_TE, "Quantized or TE grouped-tensor GroupedMLP execution requires TE."
-            align_size = (
-                get_align_size_for_quantization(self.config) if self._use_grouped_tensor else None
-            )
+            # Pass the recipe alignment explicitly: with align_size=None TE resolves it from
+            # FP8GlobalStateManager at forward time, which may miss the layer's NVFP4 autocast
+            # (16 -> NVFP4 grouped GEMM asserts split_sections % 64 == 0).
+            align_size = get_align_size_for_quantization(self.config)
             self.quantization_padding = Fp8Padding(self.num_local_experts, align_size=align_size)
             self.quantization_unpadding = Fp8Unpadding(
                 self.num_local_experts, align_size=align_size
@@ -904,6 +905,28 @@ class TEGroupedMLP(MegatronModule):
             avg_num_tokens=avg_num_tokens,
         )
 
+    def _v41_fc2_tp8_split(self, bias_act_output, tokens_per_expert, permuted_probs):
+        """Emulate vLLM TP8 Marlin GEMM2: 8 K-chunks, BF16 round + BF16 prob per chunk."""
+        lin = self.linear_fc2
+        orig_get = lin._get_weight_tensors
+        weights = orig_get()
+        k = weights[0].shape[1]
+        chunk = k // 8
+        prob_bf16 = permuted_probs.to(torch.bfloat16)
+        acc = None
+        try:
+            for r in range(8):
+                start, end = r * chunk, (r + 1) * chunk
+                w_chunk = [w[:, start:end].contiguous() for w in weights]
+                lin._get_weight_tensors = lambda ws=w_chunk: ws
+                x_chunk = bias_act_output[:, start:end].contiguous()
+                partial, _ = lin(x_chunk, tokens_per_expert)
+                y = partial * prob_bf16
+                acc = y.float() if acc is None else acc + y.float()
+        finally:
+            lin._get_weight_tensors = orig_get
+        return acc.to(torch.bfloat16)
+
     def _fused_forward(
         self,
         permuted_local_hidden_states: torch.Tensor,
@@ -1088,6 +1111,15 @@ class TEGroupedMLP(MegatronModule):
             # Probs already applied, so reset to 1.
             permuted_probs = torch.ones_like(permuted_probs)
 
+        v41_post_w2_probs = False
+        try:
+            from megatron.core.transformer.experimental_attention_variant.v41_fake_quant import (
+                v41_fake_qat_enabled,
+            )
+            v41_post_w2_probs = v41_fake_qat_enabled()
+        except ImportError:
+            pass
+
         def bias_act_func(intermediate_parallel, bias_parallel, permuted_probs):
             if self.config.moe_paged_stash:
                 _mark_te_grouped_tensor(intermediate_parallel, permuted_probs)
@@ -1106,22 +1138,34 @@ class TEGroupedMLP(MegatronModule):
                         intermediate_parallel, self.config.moe_mlp_glu_interleave_size
                     )
                 intermediate_parallel = self.activation_func(intermediate_parallel)
-                if permuted_probs is not None:
+                if permuted_probs is not None and not v41_post_w2_probs:
                     original_dtype = intermediate_parallel.dtype
                     intermediate_parallel = intermediate_parallel * permuted_probs
                     intermediate_parallel = intermediate_parallel.to(original_dtype)
             elif self.config.bias_activation_fusion and not with_glu_interleaving:
                 if self.activation_func == F.silu and self.config.gated_linear_unit:
                     # dtype is handled inside the fused kernel
-                    intermediate_parallel = weighted_bias_swiglu_impl(
-                        intermediate_parallel,
-                        bias_parallel,
-                        permuted_probs,
-                        self.config.activation_func_fp8_input_store,
-                        self.config.activation_func_clamp_value,
-                        gate_clamp_scale=self.config.activation_func_tanh_clamp_scale,
-                        linear_clamp_scale=self.config.activation_func_tanh_clamp_scale_linear,
-                    )
+                    if v41_post_w2_probs:
+                        # vLLM's MarlinExperts multiplies top-k weights in the GEMM2
+                        # epilogue, not on the activation input.
+                        intermediate_parallel = bias_swiglu_impl(
+                            intermediate_parallel,
+                            bias_parallel,
+                            self.config.activation_func_fp8_input_store,
+                            clamp_value=self.config.activation_func_clamp_value,
+                            gate_clamp_scale=self.config.activation_func_tanh_clamp_scale,
+                            linear_clamp_scale=self.config.activation_func_tanh_clamp_scale_linear,
+                        )
+                    else:
+                        intermediate_parallel = weighted_bias_swiglu_impl(
+                            intermediate_parallel,
+                            bias_parallel,
+                            permuted_probs,
+                            self.config.activation_func_fp8_input_store,
+                            self.config.activation_func_clamp_value,
+                            gate_clamp_scale=self.config.activation_func_tanh_clamp_scale,
+                            linear_clamp_scale=self.config.activation_func_tanh_clamp_scale_linear,
+                        )
                 elif self.activation_func == quick_gelu and self.config.gated_linear_unit:
                     intermediate_parallel = weighted_bias_quick_geglu_impl(
                         intermediate_parallel,
@@ -1178,9 +1222,10 @@ class TEGroupedMLP(MegatronModule):
                             intermediate_parallel, tanh_clamp_scale
                         )
                     intermediate_parallel = self.activation_func(intermediate_parallel)
-                original_dtype = intermediate_parallel.dtype
-                intermediate_parallel = intermediate_parallel * permuted_probs
-                intermediate_parallel = intermediate_parallel.to(original_dtype)
+                if not v41_post_w2_probs:
+                    original_dtype = intermediate_parallel.dtype
+                    intermediate_parallel = intermediate_parallel * permuted_probs
+                    intermediate_parallel = intermediate_parallel.to(original_dtype)
             return intermediate_parallel
 
         # Only set up the checkpoint when a backward pass will actually follow.
@@ -1241,7 +1286,20 @@ class TEGroupedMLP(MegatronModule):
         # fc2 runs outside the group-MLP offload group's saved-tensor hooks: with moe_act
         # recompute its saved input is discarded (storage resized to 0) right after fc2, and an
         # offload group must not hold such a tensor. The commit still happens after fc2 (below).
-        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
+        v41_split_fc2 = False
+        if v41_post_w2_probs:
+            import os
+
+            v41_split_fc2 = os.getenv('MCORE_BRIDGE_V41_MOE_TP8_SPLIT', '') in ('1', 'true', 'True')
+        if v41_split_fc2:
+            output = self._v41_fc2_tp8_split(bias_act_output, tokens_per_expert, permuted_probs)
+            output_bias = None
+        else:
+            output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
+            if v41_post_w2_probs and permuted_probs is not None:
+                # Marlin's GEMM2 epilogue rounds the FP32 accumulator to BF16, casts the
+                # router weight to BF16, and multiplies the two in BF16.
+                output = output * permuted_probs.to(torch.bfloat16)
         if setup_activation_checkpoint:
             self.activation_checkpoint.discard_output_and_register_recompute(output)
 

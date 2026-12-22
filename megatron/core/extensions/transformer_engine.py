@@ -448,10 +448,15 @@ def _get_fp8_model_init_for_quant_recipe(qrecipe: TEQuantizationRecipe):
         for key, val in qrecipe.recipe_attrs.items():
             setattr(quant_recipe, key, val)
 
+    preserve = torch.is_grad_enabled()
+    if os.environ.get('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', '0').lower() in ('1', 'true', 'yes'):
+        # Frozen-base runs (LoRA) never build an optimizer master from the high-precision copy;
+        # keeping it costs 2 B/param (bf16, on host) next to every fp8/fp4 param.
+        preserve = False
     return fp8_model_init(
         enabled=enabled,
         recipe=quant_recipe,
-        preserve_high_precision_init_val=torch.is_grad_enabled(),
+        preserve_high_precision_init_val=preserve,
     )
 
 
