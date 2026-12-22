@@ -116,7 +116,7 @@ class CSA2CudaGraphAdapter:
                 cu_seqlens_kv_padded=kwargs["cu_seqlens_kv_padded"],
                 max_seqlen_q=max_seqlen,
                 max_seqlen_kv=max_seqlen,
-                cp_partition_mode=self.config.cp_partition_mode,
+                cp_partition_mode=self.config.attention_cp_layout,
                 local_cp_size=self.cp_size if self.cp_size > 1 else None,
                 cp_group=self.cp_group if self.cp_size > 1 else None,
                 pad_between_seqs=True,
